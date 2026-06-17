@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>APK Forensics Intel — Cyber Cell Dashboard</title>
+  <meta name="description" content="Law enforcement APK analysis tool — sandboxed decompilation, IOC extraction, Telegram C2 intelligence, collaborative case management." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;600;700&family=Outfit:wght@300;400;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/style.css" />
+</head>
+<body>
+
+<!-- ═══════════════ OFFICER IDENTITY MODAL ══════════════════════════ -->
+<div class="modal-overlay" id="officer-modal">
+  <div class="modal-box">
+    <div class="modal-icon">🛡</div>
+    <h2 class="modal-title">OFFICER IDENTIFICATION</h2>
+    <p class="modal-sub">Identify yourself to access the system. This is logged in all case activity.</p>
+    <div class="modal-form">
+      <div class="form-group">
+        <label class="form-label">OFFICER NAME</label>
+        <input type="text" class="form-input" id="officer-name-input" placeholder="e.g. Rajesh Kumar" autocomplete="off" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">BADGE / EMPLOYEE NUMBER</label>
+        <input type="text" class="form-input" id="badge-input" placeholder="e.g. MH-2451" autocomplete="off" />
+      </div>
+    </div>
+    <button class="btn-modal-confirm" id="btn-officer-confirm">⚡ ENTER SYSTEM</button>
+  </div>
+</div>
+
+<!-- ═══════════════════════════ HEADER ══════════════════════════════ -->
+<header class="site-header">
+  <div class="header-inner">
+    <div class="logo-block">
+      <div class="logo-icon">⬡</div>
+      <div class="logo-text">
+        <span class="logo-main glitch" data-text="CYBER CELL">CYBER CELL</span>
+        <span class="logo-sub">APK Forensics Intel System</span>
+      </div>
+    </div>
+    <nav class="main-nav">
+      <button class="nav-btn active" data-page="analyze" id="nav-analyze">⚡ ANALYZE</button>
+      <button class="nav-btn" data-page="cases" id="nav-cases">📁 CASES</button>
+    </nav>
+    <div class="header-meta">
+      <div class="officer-pill" id="officer-pill" style="display:none;">
+        <span class="officer-dot"></span>
+        <span id="officer-pill-name">—</span>
+        <button class="btn-switch-officer" id="btn-switch-officer" title="Switch officer">⇄</button>
+      </div>
+      <div class="status-dot"></div>
+      <span class="status-label">ONLINE</span>
+      <div class="header-clock" id="header-clock">--:--:--</div>
+    </div>
+  </div>
+  <div class="disclaimer-bar">
+    ⚠ FOR AUTHORISED LAW ENFORCEMENT USE ONLY — Misuse may attract penalties under IT Act 2000 &amp; IPC &nbsp;|&nbsp;
+    <span class="sandbox-indicator">🛡 SANDBOX ACTIVE — APKs are never executed</span>
+  </div>
+</header>
+
+<!-- ═══════════════════════════ PAGE: ANALYZE ════════════════════════ -->
+<div class="page" id="page-analyze">
+
+  <main class="main-content">
+    <!-- Upload -->
+    <section class="upload-section" id="upload-section">
+      <div class="upload-zone" id="upload-zone">
+        <div class="upload-icon">
+          <svg width="64" height="64" viewBox="0 0 64 64" fill="none">
+            <path d="M32 8L32 40" stroke="#00ff41" stroke-width="3" stroke-linecap="round"/>
+            <path d="M18 22L32 8L46 22" stroke="#00ff41" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M10 44V52C10 54.2 11.8 56 14 56H50C52.2 56 54 54.2 54 52V44" stroke="#00ff41" stroke-width="3" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div class="upload-label">DROP SUSPECT APK HERE</div>
+        <div class="upload-sub">or <label for="file-input" class="browse-link">browse files</label></div>
+        <div class="upload-badge-row">
+          <span class="upload-badge green">🛡 SANDBOXED</span>
+          <span class="upload-badge amber">Static Analysis Only</span>
+          <span class="upload-badge dim">Max 100 MB</span>
+        </div>
+        <input type="file" id="file-input" accept=".apk" hidden />
+      </div>
+
+      <div class="file-info-bar" id="file-info-bar" style="display:none;">
+        <div class="file-icon">📦</div>
+        <div class="file-details">
+          <div class="file-name" id="file-name-display">—</div>
+          <div class="file-size" id="file-size-display">—</div>
+        </div>
+        <!-- Case attach selector -->
+        <div class="case-attach-wrap" id="case-attach-wrap">
+          <label class="form-label" style="margin-bottom:4px">ATTACH TO CASE (optional)</label>
+          <select class="form-select" id="case-attach-select">
+            <option value="">— No case —</option>
+          </select>
+        </div>
+        <button class="btn-analyze" id="btn-analyze">
+          <span class="btn-text">⚡ ANALYZE APK</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- Console -->
+    <section class="console-section" id="console-section" style="display:none;">
+      <div class="section-header">
+        <div class="section-icon">▶</div>
+        <h2 class="section-title">SANDBOX CONSOLE</h2>
+        <span class="sandbox-pill">🛡 ISOLATED PROCESS</span>
+        <div class="section-badge running" id="console-badge">RUNNING</div>
+      </div>
+      <div class="console-box" id="console-box">
+        <div class="console-inner" id="console-inner"></div>
+        <div class="console-cursor">█</div>
+      </div>
+    </section>
+
+    <!-- Results -->
+    <div id="results-area" style="display:none;">
+      <!-- Top Row -->
+      <div class="results-top-row">
+        <div class="card threat-score-card">
+          <div class="card-header"><span class="card-icon">🎯</span><span class="card-title">THREAT SCORE</span></div>
+          <div class="threat-meter-wrap">
+            <svg class="threat-gauge" viewBox="0 0 200 110" width="200" height="110">
+              <defs>
+                <linearGradient id="gaugeGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+                  <stop offset="0%" stop-color="#00ff41"/>
+                  <stop offset="50%" stop-color="#ffb700"/>
+                  <stop offset="100%" stop-color="#ff003c"/>
+                </linearGradient>
+              </defs>
+              <path d="M20 100 A80 80 0 0 1 180 100" fill="none" stroke="#1a2a1a" stroke-width="16" stroke-linecap="round"/>
+              <path id="gauge-fill" d="M20 100 A80 80 0 0 1 180 100" fill="none" stroke="url(#gaugeGrad)" stroke-width="16" stroke-linecap="round" stroke-dasharray="251" stroke-dashoffset="251"/>
+              <line id="gauge-needle" x1="100" y1="100" x2="100" y2="28" stroke="#fff" stroke-width="2.5" stroke-linecap="round" transform-origin="100 100"/>
+            </svg>
+            <div class="threat-score-num" id="threat-score-num">0</div>
+            <div class="threat-score-label" id="threat-score-label">CALCULATING...</div>
+          </div>
+        </div>
+        <div class="card meta-card">
+          <div class="card-header"><span class="card-icon">📋</span><span class="card-title">APK METADATA</span></div>
+          <div class="meta-grid" id="meta-grid"></div>
+        </div>
+        <div class="card hash-card">
+          <div class="card-header"><span class="card-icon">🔑</span><span class="card-title">FILE HASHES</span></div>
+          <div class="hash-list" id="hash-list"></div>
+        </div>
+      </div>
+
+      <div class="card full-card" id="threat-indicators-section" style="display:none;">
+        <div class="card-header"><span class="card-icon">⚠</span><span class="card-title">THREAT INDICATORS</span><span class="card-count critical" id="threat-ind-count">0</span></div>
+        <div class="indicators-grid" id="indicators-grid"></div>
+      </div>
+
+      <div class="card full-card" id="perms-section" style="display:none;">
+        <div class="card-header"><span class="card-icon">🔓</span><span class="card-title">DANGEROUS PERMISSIONS</span><span class="card-count" id="perms-count">0</span></div>
+        <div class="perms-grid" id="perms-grid"></div>
+      </div>
+
+      <div class="card full-card" id="iocs-section" style="display:none;">
+        <div class="card-header"><span class="card-icon">🎯</span><span class="card-title">EXTRACTED IOCs — INDICATORS OF COMPROMISE</span><span class="card-count" id="iocs-count">0</span></div>
+        <div class="ioc-tabs" id="ioc-tabs">
+          <button class="ioc-tab active" data-filter="all">ALL</button>
+          <button class="ioc-tab" data-filter="telegram_token">TELEGRAM</button>
+          <button class="ioc-tab" data-filter="firebase_rtdb">FIREBASE</button>
+          <button class="ioc-tab" data-filter="indian_phone">PHONE</button>
+          <button class="ioc-tab" data-filter="ip_address">IP / URL</button>
+          <button class="ioc-tab" data-filter="google_api_key">API KEYS</button>
+        </div>
+        <div class="iocs-list" id="iocs-list"></div>
+      </div>
+
+      <div class="card full-card network-flows-card" id="network-flows-section" style="display:none;">
+        <div class="card-header"><span class="card-icon">🌐</span><span class="card-title">EXFILTRATION FLOWS &amp; C2 DESTINATIONS</span><span class="card-count" id="flows-count">0</span></div>
+        <div class="flows-list" id="flows-list"></div>
+      </div>
+
+      <div class="card full-card telegram-intel-card" id="telegram-section" style="display:none;">
+        <div class="card-header"><span class="card-icon">🤖</span><span class="card-title">TELEGRAM C2 INTELLIGENCE</span><span class="card-badge critical-badge">LIVE QUERY</span></div>
+        <div id="telegram-query-wrap">
+          <div class="telegram-token-input-row" id="telegram-token-select"></div>
+          <button class="btn-telegram-query" id="btn-tg-query">⚡ QUERY TELEGRAM API NOW</button>
+        </div>
+        <div id="telegram-intel-results" style="display:none;"></div>
+      </div>
+
+      <div class="card full-card" id="components-section" style="display:none;">
+        <div class="card-header"><span class="card-icon">🧩</span><span class="card-title">APP COMPONENTS</span></div>
+        <div class="components-grid" id="components-grid"></div>
+      </div>
+
+      <!-- Intent Filters -->
+      <div class="card full-card" id="intent-filters-section" style="display:none;">
+        <div class="card-header"><span class="card-icon">🔗</span><span class="card-title">INTENT FILTERS &amp; DEEP LINKS</span><span class="card-count" id="intents-count">0</span></div>
+        <div class="intent-filters-list" id="intent-filters-list"></div>
+      </div>
+
+      <!-- DEX Info -->
+      <div class="card full-card" id="dex-info-section" style="display:none;">
+        <div class="card-header"><span class="card-icon">⚙</span><span class="card-title">DEX FILE ANALYSIS</span><span class="card-count" id="dex-count">0</span></div>
+        <div class="dex-info-grid" id="dex-info-grid"></div>
+      </div>
+
+      <!-- Native Libraries -->
+      <div class="card full-card" id="native-libs-section" style="display:none;">
+        <div class="card-header"><span class="card-icon">🔧</span><span class="card-title">NATIVE LIBRARIES (.so)</span><span class="card-count" id="libs-count">0</span></div>
+        <div class="native-libs-list" id="native-libs-list"></div>
+      </div>
+
+      <!-- Asset Inventory -->
+      <div class="card full-card" id="asset-inventory-section" style="display:none;">
+        <div class="card-header"><span class="card-icon">📁</span><span class="card-title">ASSET INVENTORY</span><span class="card-count" id="assets-count">0</span></div>
+        <div id="asset-suspicious-alert" style="display:none;" class="asset-alert"></div>
+        <div class="asset-inventory-list" id="asset-inventory-list"></div>
+      </div>
+
+      <!-- Certificate Info -->
+      <div class="card full-card" id="cert-info-section" style="display:none;">
+        <div class="card-header"><span class="card-icon">🔐</span><span class="card-title">SIGNING CERTIFICATE</span></div>
+        <div class="cert-info-grid" id="cert-info-grid"></div>
+      </div>
+
+      <!-- Analysis Pipeline Status -->
+      <div class="card full-card" id="pipeline-status-section" style="display:none;">
+        <div class="card-header"><span class="card-icon">🔬</span><span class="card-title">ANALYSIS PIPELINE STATUS</span></div>
+        <div class="pipeline-status-grid" id="pipeline-status-grid"></div>
+      </div>
+
+      <!-- Attach to case -->
+      <div class="card full-card attach-result-card" id="attach-result-section" style="display:none;">
+        <div class="card-header"><span class="card-icon">📁</span><span class="card-title">ATTACH TO CASE</span></div>
+        <div class="attach-result-body">
+          <div class="attach-row">
+            <select class="form-select" id="attach-case-select-result">
+              <option value="">— Select a case —</option>
+            </select>
+            <button class="btn-attach" id="btn-attach-result">📎 Attach to Case</button>
+          </div>
+          <div id="attach-success-msg" style="display:none;" class="attach-success">✓ Analysis attached successfully!</div>
+        </div>
+      </div>
+
+      <div class="export-bar">
+        <button class="btn-export" id="btn-export-json">⬇ Export JSON Report</button>
+        <span class="export-note">Full forensic report for case filing</span>
+      </div>
+    </div>
+  </main>
+</div>
+
+<!-- ═══════════════════════════ PAGE: CASES ══════════════════════════ -->
+<div class="page" id="page-cases" style="display:none;">
+
+  <!-- Cases list view -->
+  <div id="cases-list-view">
+    <div class="cases-header">
+      <div class="cases-header-left">
+        <h1 class="cases-title">📁 CASE MANAGEMENT</h1>
+      </div>
+      <button class="btn-new-case" id="btn-new-case">＋ NEW CASE</button>
+    </div>
+
+    <div class="cases-search-bar">
+      <div class="search-wrap">
+        <span class="search-icon">🔍</span>
+        <input type="text" class="search-input" id="cases-search-input" placeholder="Search by case name, number, officer, tags..." autocomplete="off" />
+        <div class="search-spinner" id="cases-search-spinner" style="display:none;"><span class="spinner-small"></span></div>
+        <button class="btn-search-clear" id="btn-search-clear" style="display:none;">✕</button>
+      </div>
+      <div class="cases-filter-row">
+        <button class="case-filter-btn active" data-status="ALL">ALL</button>
+        <button class="case-filter-btn" data-status="ACTIVE">ACTIVE</button>
+        <button class="case-filter-btn" data-status="PENDING">PENDING</button>
+        <button class="case-filter-btn" data-status="CLOSED">CLOSED</button>
+        <button class="case-filter-btn" data-status="REFERRED">REFERRED</button>
+      </div>
+    </div>
+
+    <div class="cases-grid" id="cases-grid">
+      <div class="cases-empty" id="cases-empty">
+        <div class="cases-empty-icon">📂</div>
+        <div class="cases-empty-title">No Cases Found</div>
+        <div class="cases-empty-sub">Create a new case to start collaborative investigation</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Case Detail view (hidden by default) -->
+  <div id="case-detail-view" style="display:none;">
+    <div class="case-detail-nav">
+      <button class="btn-back-cases" id="btn-back-cases">← Back to Cases</button>
+      <div class="case-detail-breadcrumb" id="case-breadcrumb">Cases / —</div>
+      <button class="btn-delete-case" id="btn-delete-case">🗑 DELETE CASE</button>
+      <div class="case-sync-indicator" id="case-sync-indicator">
+        <span class="sync-dot"></span>
+        <span id="sync-label">LIVE SYNC</span>
+      </div>
+    </div>
+
+    <div class="case-detail-header" id="case-detail-header">
+      <!-- Populated by JS -->
+    </div>
+
+    <div class="case-detail-grid">
+      <!-- Left: Notes editor -->
+      <div class="case-notes-panel">
+        <div class="case-panel-header">
+          <span class="case-panel-icon">📝</span>
+          <span class="case-panel-title">COLLABORATIVE NOTES</span>
+          <span class="notes-sync-badge" id="notes-sync-badge">AUTO-SAVE ON</span>
+        </div>
+        <div class="notes-meta-bar" id="notes-meta-bar">
+          <!-- last saved info -->
+        </div>
+        <textarea class="notes-editor" id="notes-editor" placeholder="Type investigation notes here... All officers can see and edit this in real time.&#10;&#10;Include:&#10;• Victim details&#10;• APK source / how obtained&#10;• Scammer contact details found&#10;• Action taken&#10;• Next steps"></textarea>
+        <div class="notes-actions">
+          <button class="btn-save-notes" id="btn-save-notes">💾 SAVE NOTES</button>
+          <span class="notes-char-count" id="notes-char-count">0 chars</span>
+        </div>
+      </div>
+
+      <!-- Right: Activity + Analyses -->
+      <div class="case-right-panel">
+        <!-- Status control -->
+        <div class="case-status-card">
+          <div class="case-panel-header">
+            <span class="case-panel-icon">⚡</span>
+            <span class="case-panel-title">CASE STATUS</span>
+          </div>
+          <div class="status-btn-row" id="status-btn-row">
+            <button class="btn-status" data-status="ACTIVE">🟢 ACTIVE</button>
+            <button class="btn-status" data-status="PENDING">🟡 PENDING</button>
+            <button class="btn-status" data-status="REFERRED">🔵 REFERRED</button>
+            <button class="btn-status" data-status="CLOSED">⚫ CLOSED</button>
+          </div>
+        </div>
+
+        <!-- Attached analyses -->
+        <div class="case-analyses-card" id="case-analyses-card">
+          <div class="case-panel-header">
+            <span class="case-panel-icon">🔬</span>
+            <span class="case-panel-title">APK ANALYSES</span>
+            <span class="card-count" id="analyses-count">0</span>
+          </div>
+          <div id="case-analyses-list"></div>
+          <div class="attach-current-wrap" id="attach-current-wrap" style="display:none;">
+            <p class="attach-hint">You have an unattached analysis result. Attach it to this case?</p>
+            <button class="btn-attach-current" id="btn-attach-current">📎 Attach Current Analysis</button>
+          </div>
+        </div>
+
+        <!-- Activity log -->
+        <div class="case-activity-card">
+          <div class="case-panel-header">
+            <span class="case-panel-icon">📜</span>
+            <span class="case-panel-title">ACTIVITY LOG</span>
+          </div>
+          <div class="activity-list" id="activity-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════ NEW CASE MODAL ══════════════════════════════════ -->
+<div class="modal-overlay" id="new-case-modal" style="display:none;">
+  <div class="modal-box wide">
+    <h2 class="modal-title">＋ CREATE NEW CASE</h2>
+    <p class="modal-sub">This case will be visible to all officers. Use a descriptive title.</p>
+    <div class="modal-form">
+      <div class="form-group">
+        <label class="form-label">CASE TITLE *</label>
+        <input type="text" class="form-input" id="new-case-title" placeholder="e.g. FedEx Fake App — Victim: Ramesh Gupta, Pune" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">DESCRIPTION / FIR DETAILS</label>
+        <textarea class="form-textarea" id="new-case-desc" rows="3" placeholder="Brief summary of the complaint, victim info, amount lost..."></textarea>
+      </div>
+      <div class="form-group">
+        <label class="form-label">TAGS (comma-separated)</label>
+        <input type="text" class="form-input" id="new-case-tags" placeholder="e.g. FedEx, SMS-forward, Firebase, Pune" />
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn-modal-cancel" id="btn-cancel-new-case">Cancel</button>
+      <button class="btn-modal-confirm" id="btn-submit-new-case">⚡ CREATE CASE</button>
+    </div>
+  </div>
+</div>
+
+<footer class="site-footer">
+  <div>APK Forensics Intel Dashboard &copy; 2025 — Cyber Cell Internal Tool</div>
+</footer>
+
+<script src="/static/js/app.js"></script>
+</body>
+</html>
