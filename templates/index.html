@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>APK Forensics Intel — Cyber Cell Dashboard</title>
+  <title>Shield</title>
   <meta name="description" content="Law enforcement APK analysis tool — sandboxed decompilation, IOC extraction, Telegram C2 intelligence, collaborative case management." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;600;700&family=Outfit:wght@300;400;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/style.css" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css', v='20260619c') }}" />
 </head>
 <body>
 
@@ -37,12 +37,14 @@
     <div class="logo-block">
       <div class="logo-icon">⬡</div>
       <div class="logo-text">
-        <span class="logo-main glitch" data-text="CYBER CELL">CYBER CELL</span>
-        <span class="logo-sub">APK Forensics Intel System</span>
+        <span class="logo-main glitch" data-text="SHIELD">SHIELD</span>
+        <span class="logo-sub">Forensic Intel System</span>
       </div>
     </div>
     <nav class="main-nav">
       <button class="nav-btn active" data-page="analyze" id="nav-analyze">⚡ ANALYZE</button>
+      <button class="nav-btn" data-page="briefing" id="nav-briefing">📝 BRIEFING</button>
+      <button class="nav-btn" data-page="osint" id="nav-osint">🔎 OSINT</button>
       <button class="nav-btn" data-page="cases" id="nav-cases">📁 CASES</button>
     </nav>
     <div class="header-meta">
@@ -51,14 +53,8 @@
         <span id="officer-pill-name">—</span>
         <button class="btn-switch-officer" id="btn-switch-officer" title="Switch officer">⇄</button>
       </div>
-      <div class="status-dot"></div>
-      <span class="status-label">ONLINE</span>
       <div class="header-clock" id="header-clock">--:--:--</div>
     </div>
-  </div>
-  <div class="disclaimer-bar">
-    ⚠ FOR AUTHORISED LAW ENFORCEMENT USE ONLY — Misuse may attract penalties under IT Act 2000 &amp; IPC &nbsp;|&nbsp;
-    <span class="sandbox-indicator">🛡 SANDBOX ACTIVE — APKs are never executed</span>
   </div>
 </header>
 
@@ -76,14 +72,14 @@
             <path d="M10 44V52C10 54.2 11.8 56 14 56H50C52.2 56 54 54.2 54 52V44" stroke="#00ff41" stroke-width="3" stroke-linecap="round"/>
           </svg>
         </div>
-        <div class="upload-label">DROP SUSPECT APK HERE</div>
+        <div class="upload-label">DROP SUSPECT FILE HERE</div>
         <div class="upload-sub">or <label for="file-input" class="browse-link">browse files</label></div>
         <div class="upload-badge-row">
-          <span class="upload-badge green">🛡 SANDBOXED</span>
-          <span class="upload-badge amber">Static Analysis Only</span>
-          <span class="upload-badge dim">Max 100 MB</span>
+          <span class="upload-badge green">VirusTotal Intelligence</span>
+          <span class="upload-badge amber">Hybrid + Local Runtime Leads</span>
+          <span class="upload-badge dim">Any File Type</span>
         </div>
-        <input type="file" id="file-input" accept=".apk" hidden />
+        <input type="file" id="file-input" hidden />
       </div>
 
       <div class="file-info-bar" id="file-info-bar" style="display:none;">
@@ -100,7 +96,7 @@
           </select>
         </div>
         <button class="btn-analyze" id="btn-analyze">
-          <span class="btn-text">⚡ ANALYZE APK</span>
+          <span class="btn-text">⚡ ANALYZE FILE</span>
         </button>
       </div>
     </section>
@@ -143,12 +139,23 @@
           </div>
         </div>
         <div class="card meta-card">
-          <div class="card-header"><span class="card-icon">📋</span><span class="card-title">APK METADATA</span></div>
+          <div class="card-header"><span class="card-icon">📋</span><span class="card-title">FILE METADATA</span></div>
           <div class="meta-grid" id="meta-grid"></div>
         </div>
         <div class="card hash-card">
           <div class="card-header"><span class="card-icon">🔑</span><span class="card-title">FILE HASHES</span></div>
           <div class="hash-list" id="hash-list"></div>
+        </div>
+      </div>
+
+      <div class="results-top-row secondary-top-row">
+        <div class="card">
+          <div class="card-header"><span class="card-icon">🧠</span><span class="card-title">PROVIDER CONSENSUS</span></div>
+          <div class="provider-consensus" id="provider-consensus"></div>
+        </div>
+        <div class="card">
+          <div class="card-header"><span class="card-icon">🗺</span><span class="card-title">INVESTIGATION SNAPSHOT</span></div>
+          <div class="snapshot-grid" id="snapshot-grid"></div>
         </div>
       </div>
 
@@ -178,6 +185,16 @@
       <div class="card full-card network-flows-card" id="network-flows-section" style="display:none;">
         <div class="card-header"><span class="card-icon">🌐</span><span class="card-title">EXFILTRATION FLOWS &amp; C2 DESTINATIONS</span><span class="card-count" id="flows-count">0</span></div>
         <div class="flows-list" id="flows-list"></div>
+      </div>
+
+      <div class="card full-card" id="investigation-leads-section" style="display:none;">
+        <div class="card-header"><span class="card-icon">🧭</span><span class="card-title">INVESTIGATION LEADS</span><span class="card-count" id="leads-count">0</span></div>
+        <div class="investigation-leads-grid" id="investigation-leads-grid"></div>
+      </div>
+
+      <div class="card full-card" id="lead-corroboration-section" style="display:none;">
+        <div class="card-header"><span class="card-icon">📌</span><span class="card-title">LEAD CORROBORATION</span><span class="card-count" id="corroboration-count">0</span></div>
+        <div class="lead-corroboration-list" id="lead-corroboration-list"></div>
       </div>
 
       <div class="card full-card telegram-intel-card" id="telegram-section" style="display:none;">
@@ -250,6 +267,93 @@
         <span class="export-note">Full forensic report for case filing</span>
       </div>
     </div>
+  </main>
+</div>
+
+<!-- ═══════════════════════════ PAGE: BRIEFING ═══════════════════════ -->
+<div class="page" id="page-briefing" style="display:none;">
+  <main class="main-content">
+    <section class="card full-card briefing-workbench">
+      <div class="card-header"><span class="card-icon">📝</span><span class="card-title">INVESTIGATION BRIEFING WORKBENCH</span></div>
+      <div class="briefing-controls">
+        <div class="briefing-control-group">
+          <label class="form-label">SOURCE MODE</label>
+          <select class="form-select" id="brief-source-mode">
+            <option value="active_analysis">Active Analysis</option>
+            <option value="current_case">Open Case</option>
+            <option value="selected_case">Choose Case</option>
+          </select>
+        </div>
+        <div class="briefing-control-group" id="brief-case-picker-wrap" style="display:none;">
+          <label class="form-label">CASE</label>
+          <select class="form-select" id="brief-case-select">
+            <option value="">— Select a case —</option>
+          </select>
+        </div>
+        <div class="briefing-control-group" id="brief-analysis-picker-wrap" style="display:none;">
+          <label class="form-label">ANALYSIS</label>
+          <select class="form-select" id="brief-analysis-select">
+            <option value="">Latest analysis in case</option>
+          </select>
+        </div>
+        <div class="briefing-control-group">
+          <label class="form-label">BRIEF STYLE</label>
+          <select class="form-select" id="brief-style-select">
+            <option value="field">Field Brief</option>
+            <option value="executive">Executive Summary</option>
+            <option value="request">Service Request Note</option>
+          </select>
+        </div>
+      </div>
+      <div class="briefing-grid">
+        <div class="briefing-panel">
+          <div class="briefing-panel-title">AUTO BRIEF GENERATOR</div>
+          <p class="briefing-sub">Turns the current analysis or open case into a short investigator brief with findings, leads, and next actions.</p>
+          <div class="briefing-actions">
+            <button class="btn-attach" id="btn-generate-brief">Generate Brief</button>
+            <button class="btn-attach" id="btn-copy-brief">Copy Brief</button>
+            <button class="btn-attach" id="btn-export-brief">Export TXT</button>
+          </div>
+          <div class="briefing-status" id="brief-source-summary">No source selected yet.</div>
+          <textarea class="form-textarea briefing-textarea" id="brief-output" placeholder="Generated brief will appear here."></textarea>
+        </div>
+
+        <div class="briefing-panel">
+          <div class="briefing-panel-title">SERVICE REQUEST PACK</div>
+          <p class="briefing-sub">Builds an India-focused request checklist for platforms, hosting, wallets, and payment rails seen in the current evidence.</p>
+          <div class="briefing-actions">
+            <button class="btn-attach" id="btn-build-requests">Build Request Pack</button>
+          </div>
+          <div class="request-pack-list" id="request-pack-list">
+            <div class="briefing-empty">Open a case or run an analysis, then build the request pack.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="briefing-evidence-section">
+        <div class="briefing-panel-title">EVIDENCE MATRIX</div>
+        <div class="evidence-matrix" id="brief-evidence-matrix">
+          <div class="briefing-empty">Generate context from a scan or case to populate the evidence matrix.</div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- ═══════════════════════════ PAGE: OSINT ════════════════════════ -->
+<div class="page" id="page-osint" style="display:none;">
+  <main class="main-content">
+    <section class="card full-card osint-workbench">
+      <div class="card-header"><span class="card-icon">🔎</span><span class="card-title">INDIA-FOCUSED OSINT WORKBENCH</span></div>
+      <div class="osint-grid osint-ai-only">
+        <div class="osint-input-panel">
+          <textarea class="form-textarea osint-textarea" id="osint-input" placeholder="Paste complaint text, chat logs, UPI IDs, phone numbers, IFSC, pincodes, URLs, emails, Telegram tokens, IPs..."></textarea>
+          <div class="attach-row">
+            <button class="btn-analyze" id="btn-google-ai-mode" type="button"><span class="btn-text">Open Google AI Mode</span></button>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 </div>
 
@@ -344,7 +448,7 @@
         <div class="case-analyses-card" id="case-analyses-card">
           <div class="case-panel-header">
             <span class="case-panel-icon">🔬</span>
-            <span class="case-panel-title">APK ANALYSES</span>
+            <span class="case-panel-title">FILE ANALYSES</span>
             <span class="card-count" id="analyses-count">0</span>
           </div>
           <div id="case-analyses-list"></div>
@@ -352,6 +456,16 @@
             <p class="attach-hint">You have an unattached analysis result. Attach it to this case?</p>
             <button class="btn-attach-current" id="btn-attach-current">📎 Attach Current Analysis</button>
           </div>
+        </div>
+
+        <!-- Attached OSINT reports -->
+        <div class="case-analyses-card" id="case-osint-card">
+          <div class="case-panel-header">
+            <span class="case-panel-icon">🔎</span>
+            <span class="case-panel-title">OSINT REPORTS</span>
+            <span class="card-count" id="osint-count">0</span>
+          </div>
+          <div id="case-osint-list"></div>
         </div>
 
         <!-- Activity log -->
@@ -394,9 +508,9 @@
 </div>
 
 <footer class="site-footer">
-  <div>APK Forensics Intel Dashboard &copy; 2025 — Cyber Cell Internal Tool</div>
+  <div>Shield &copy; 2025 — Cyber Cell Internal Tool</div>
 </footer>
 
-<script src="/static/js/app.js"></script>
+<script src="{{ url_for('static', filename='js/app.js', v='20260619c') }}"></script>
 </body>
 </html>

@@ -63,6 +63,17 @@ def init_db():
             timestamp     TEXT NOT NULL,
             FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE
         );
+
+        CREATE TABLE IF NOT EXISTS case_osint (
+            id            TEXT PRIMARY KEY,
+            case_id       TEXT NOT NULL,
+            title         TEXT NOT NULL,
+            osint_json    TEXT NOT NULL,
+            created_by    TEXT NOT NULL,
+            badge_number  TEXT NOT NULL,
+            timestamp     TEXT NOT NULL,
+            FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE
+        );
         """)
 
 
@@ -165,6 +176,7 @@ def get_case(case_id: str) -> Optional[Dict]:
     case = dict(row)
     case["activity"]  = get_case_activity(case_id)
     case["analyses"]  = get_case_analyses(case_id)
+    case["osint_reports"] = get_case_osint(case_id)
     return case
 
 
@@ -282,6 +294,43 @@ def get_analysis_json(analysis_id: str) -> Optional[Dict]:
     if not row:
         return None
     return json.loads(row["analysis_json"])
+
+
+def attach_osint(case_id: str, title: str, osint_data: dict,
+                 officer_name: str, badge_number: str) -> str:
+    osint_id = str(uuid.uuid4())
+    now = _now()
+    with _conn() as conn:
+        conn.execute("""
+            INSERT INTO case_osint (id, case_id, title, osint_json,
+                                    created_by, badge_number, timestamp)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (osint_id, case_id, title, json.dumps(osint_data), officer_name, badge_number, now))
+        conn.execute("UPDATE cases SET updated_at = ? WHERE id = ?", (now, case_id))
+        conn.execute("""
+            INSERT INTO case_activity (case_id, officer_name, badge_number,
+                                       action, detail, timestamp)
+            VALUES (?, ?, ?, 'OSINT_ATTACHED', ?, ?)
+        """, (case_id, officer_name, badge_number, f"OSINT report attached: {title}", now))
+    return osint_id
+
+
+def get_case_osint(case_id: str) -> List[Dict]:
+    with _conn() as conn:
+        rows = conn.execute("""
+            SELECT id, case_id, title, created_by, badge_number, timestamp
+            FROM case_osint WHERE case_id = ?
+            ORDER BY timestamp DESC
+        """, (case_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_osint_json(osint_id: str) -> Optional[Dict]:
+    with _conn() as conn:
+        row = conn.execute("SELECT osint_json FROM case_osint WHERE id = ?", (osint_id,)).fetchone()
+    if not row:
+        return None
+    return json.loads(row["osint_json"])
 
 
 def delete_case(case_id: str) -> bool:

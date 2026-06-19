@@ -6,9 +6,9 @@ Runs APK analysis in an isolated child process with layered timeouts.
 Architecture:
   1. Pre-validation (zip-bomb detection, size checks) — runs in main process
   2. Subprocess with per-stage signal.alarm() timeouts:
-     - Stage A: Androguard full parse (30s limit)
-     - Stage B: apkInspector + raw fallback (45s limit)
-  3. If Stage A times out, Stage B still runs — we never lose the entire analysis
+     - Stage A: apkInspector manifest + raw fallback (60s limit)
+     - Stage B: APKTool/JADX/Android SDK static analyzers (60s+ limits)
+  3. Tool failures are captured per-engine — we never lose the entire analysis
 """
 
 import multiprocessing
@@ -22,7 +22,7 @@ from typing import Tuple, Optional, Dict, Any
 
 # ── Timeout constants ──────────────────────────────────────────────────────────
 OVERALL_TIMEOUT_SECONDS = 180   # Hard wall-clock limit for subprocess
-ANDROGUARD_STAGE_TIMEOUT = 60   # Increased from 30s to 60s for larger APKs
+ANDROID_STAGE_TIMEOUT = 60      # Android SDK/APKTool budget for larger APKs
 FALLBACK_STAGE_TIMEOUT = 60     # Increased from 45s to 60s
 
 # ── Zip-bomb / malformed APK pre-checks ────────────────────────────────────────
@@ -82,17 +82,10 @@ def _worker(apk_path: str, temp_result_path: str):
     Writes results to a temp file to avoid multiprocessing.Queue deadlocks on large strings.
     """
     try:
-        # Restrict child from spawning further children (belt-and-suspenders)
-        try:
-            import resource
-            resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
-        except Exception:
-            pass
-
         from analyzer.apk_analyzer import analyze_apk_staged
         result = analyze_apk_staged(
             apk_path,
-            androguard_timeout=ANDROGUARD_STAGE_TIMEOUT,
+            android_timeout=ANDROID_STAGE_TIMEOUT,
             fallback_timeout=FALLBACK_STAGE_TIMEOUT,
         )
         

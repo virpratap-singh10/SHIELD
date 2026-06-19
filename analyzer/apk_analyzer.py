@@ -4,8 +4,8 @@ apk_analyzer.py
 Core APK analysis engine — multi-stage, timeout-resilient.
 
 Architecture:
-  Stage A — Androguard full parse (with signal.alarm timeout)
-  Stage B — apkInspector + raw ZIP string extraction (fallback if A fails)
+  Stage A — Android SDK tools + apkInspector manifest parse
+  Stage B — APKTool/JADX static decode when available
   Stage C — Always runs: threat indicators, component analysis
 
 Extracts:
@@ -23,10 +23,34 @@ import re
 import io
 import signal
 import hashlib
+import shutil
+import subprocess
 import zipfile
-import traceback
+import glob
+import tempfile
 import xml.etree.ElementTree as ET
 from typing import Dict, Any, List, Optional
+
+
+def _local_tool_paths() -> List[str]:
+    paths = [os.path.join(os.getcwd(), "tools", "apkid-venv", "bin")]
+    sdk_roots = [
+        os.environ.get("ANDROID_HOME"),
+        os.environ.get("ANDROID_SDK_ROOT"),
+        "/Users/vpsingh/Library/Android/sdk",
+        "/opt/homebrew/share/android-commandlinetools",
+    ]
+    for root in [r for r in sdk_roots if r]:
+        paths.extend(glob.glob(os.path.join(root, "build-tools", "*")))
+        paths.extend(glob.glob(os.path.join(root, "cmdline-tools", "*", "bin")))
+        paths.append(os.path.join(root, "platform-tools"))
+    return [p for p in paths if os.path.isdir(p)]
+
+TEST_ARTIFACT_RE = re.compile(
+    r"\b(test|dummy|fake|sample|example|mock|placeholder|demo|localhost|"
+    r"do not use|not real|invalid|staging|debug)\b",
+    re.IGNORECASE,
+)
 
 # ── apkInspector imports ──────────────────────────────────────────────────────
 try:
@@ -173,6 +197,7 @@ def extract_native_libs(apk_path: str) -> List[Dict[str, Any]]:
 def extract_asset_inventory(apk_path: str) -> Dict[str, Any]:
     """Catalog assets/ directory and flag suspicious file types."""
     suspicious_extensions = {".dex", ".apk", ".jar", ".so", ".bin", ".dat", ".enc", ".zip", ".rar", ".7z"}
+    benign_asset_tokens = ("sample", "samples", "demo", "debug", "test", "example", "hello", "tutorial")
     inventory = {"files": [], "suspicious_files": [], "total_count": 0, "total_size": 0}
     try:
         with zipfile.ZipFile(apk_path, "r") as z:
@@ -189,8 +214,13 @@ def extract_asset_inventory(apk_path: str) -> Dict[str, Any]:
 
                     ext = os.path.splitext(info.filename)[1].lower()
                     if ext in suspicious_extensions:
-                        entry["reason"] = f"Hidden payload ({ext})"
-                        inventory["suspicious_files"].append(entry)
+                        asset_name = os.path.basename(info.filename).lower()
+                        if any(token in asset_name for token in benign_asset_tokens):
+                            entry["reason"] = f"Embedded sample asset ({ext})"
+                            entry["benign_demo_asset"] = True
+                        else:
+                            entry["reason"] = f"Hidden payload ({ext})"
+                            inventory["suspicious_files"].append(entry)
     except Exception:
         pass
     inventory["total_size_human"] = _human_size(inventory["total_size"])
@@ -251,127 +281,427 @@ def extract_dex_metadata(apk_path: str) -> Dict[str, Any]:
     return dex_info
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# STAGE A — ANDROGUARD FULL PARSE
-# ══════════════════════════════════════════════════════════════════════════════
-
-def _run_androguard(apk_path: str, timeout: int) -> Optional[Dict[str, Any]]:
-    """
-    Attempt full Androguard parse with a signal.alarm() timeout.
-    Returns parsed data dict or None on failure/timeout.
-    """
-    old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
-    signal.alarm(timeout)
+def run_zip_structure_analyzer(apk_path: str) -> Dict[str, Any]:
+    """Independent ZIP/APK structure inspection."""
+    tool = {"name": "zip_structure", "status": "ok", "findings": [], "summary": {}}
     try:
-        from androguard.core.apk import APK
-        a = APK(apk_path)
+        with zipfile.ZipFile(apk_path, "r") as z:
+            infos = z.infolist()
+            names = [i.filename for i in infos]
+            total_uncompressed = sum(i.file_size for i in infos)
+            total_compressed = sum(i.compress_size for i in infos)
+            duplicate_count = len(names) - len(set(names))
+            dex_files = [n for n in names if n.endswith(".dex")]
+            cert_files = [n for n in names if n.startswith("META-INF/") and n.endswith((".RSA", ".DSA", ".EC"))]
+            suspicious_entries = [
+                n for n in names
+                if n.startswith("assets/")
+                and os.path.splitext(n)[1].lower() in {".apk", ".dex", ".jar", ".so", ".enc"}
+                and not any(token in os.path.basename(n).lower() for token in ("sample", "samples", "demo", "debug", "test", "example", "hello", "tutorial"))
+            ]
 
-        data: Dict[str, Any] = {}
+            tool["summary"] = {
+                "entry_count": len(infos),
+                "duplicate_entries": duplicate_count,
+                "dex_count": len(dex_files),
+                "certificate_files": cert_files,
+                "compressed_size": total_compressed,
+                "uncompressed_size": total_uncompressed,
+                "compression_ratio": round(total_uncompressed / total_compressed, 2) if total_compressed else None,
+            }
+            if "AndroidManifest.xml" not in names:
+                tool["findings"].append({"severity": "CRITICAL", "label": "Missing AndroidManifest.xml"})
+            if duplicate_count:
+                tool["findings"].append({"severity": "HIGH", "label": f"{duplicate_count} duplicate ZIP entries"})
+            if suspicious_entries:
+                tool["findings"].append({"severity": "MEDIUM", "label": f"Executable payloads in assets/: {', '.join(suspicious_entries[:5])}"})
+            if len(dex_files) > 5:
+                tool["findings"].append({"severity": "LOW", "label": f"Unusually high DEX count: {len(dex_files)}"})
+    except Exception as exc:
+        tool.update({"status": "error", "error": f"{type(exc).__name__}: {exc}"})
+    return tool
 
-        # Metadata
-        cert_info = None
+
+def run_dex_pattern_analyzer(strings: List[str], classes: List[str]) -> Dict[str, Any]:
+    """Independent static DEX/string pattern scanner for suspicious API usage."""
+    tool = {"name": "dex_pattern_scanner", "status": "ok", "findings": [], "summary": {}}
+    text = "\n".join(strings[:50000]).lower()
+    class_text = "\n".join(classes[:5000]).lower()
+    patterns = {
+        "dynamic_code_loading": ("HIGH", ["dalvik/system/dexclassloader", "pathclassloader", "loadclass"]),
+        "reflection": ("LOW", ["java/lang/reflect", "getdeclaredmethod", "invoke("]),
+        "root_or_su_checks": ("MEDIUM", ["/system/bin/su", "/system/xbin/su", "magisk", "supersu"]),
+        "anti_debug": ("MEDIUM", ["isdebuggerconnected", "tracerpid", "ptrace"]),
+        "crypto_or_packing": ("LOW", ["javax/crypto/cipher", "aes/cbc", "aes/ecb", "base64.decode"]),
+        "sms_api_usage": ("MEDIUM", ["smsmanager", "sendtextmessage", "telephony.sms_received"]),
+        "notification_access_usage": ("MEDIUM", ["notificationlistenerservice", "android.service.notification"]),
+        "accessibility_usage": ("MEDIUM", ["accessibilityservice", "android.accessibilityservice"]),
+        "device_admin_usage": ("MEDIUM", ["deviceadminreceiver", "devicepolicymanager"]),
+        "network_client_usage": ("MEDIUM", ["okhttp", "retrofit2", "httpurlconnection", "volley", "socket", "getoutputstream", "post("]),
+        "webview_js_bridge": ("MEDIUM", ["addjavascriptinterface", "setjavascriptenabled"]),
+    }
+    hits = {}
+    for key, (severity, needles) in patterns.items():
+        matched = [n for n in needles if n in text or n in class_text]
+        if matched:
+            hits[key] = matched[:5]
+            tool["findings"].append({
+                "severity": severity,
+                "label": key.replace("_", " ").title(),
+                "matches": matched[:5],
+            })
+    tool["summary"] = {"pattern_groups_hit": len(hits), "hits": hits}
+    return tool
+
+
+def run_external_cli_analyzers(apk_path: str, timeout: int = 20) -> List[Dict[str, Any]]:
+    """Run optional installed Android/APK CLI analyzers without making them hard dependencies."""
+    env = os.environ.copy()
+    extra_paths = _local_tool_paths()
+    openjdk_home = "/opt/homebrew/opt/openjdk"
+    if os.path.isdir(openjdk_home):
+        env.setdefault("JAVA_HOME", openjdk_home)
+        extra_paths.append(os.path.join(openjdk_home, "bin"))
+    if extra_paths:
+        env["PATH"] = os.pathsep.join(extra_paths + [env.get("PATH", "")])
+
+    commands = [
+        ("apkid", ["apkid", "-j", apk_path]),
+        ("apkanalyzer_summary", ["apkanalyzer", "apk", "summary", apk_path]),
+        ("apkanalyzer_permissions", ["apkanalyzer", "manifest", "permissions", apk_path]),
+        ("aapt_badging", ["aapt", "dump", "badging", apk_path]),
+        ("apksigner", ["apksigner", "verify", "--print-certs", apk_path]),
+    ]
+    results = []
+    for name, cmd in commands:
+        executable = shutil.which(cmd[0], path=env.get("PATH"))
+        if not executable:
+            results.append({"name": name, "status": "unavailable", "reason": f"{cmd[0]} not installed"})
+            continue
+        cmd = [executable] + cmd[1:]
         try:
-            certs = a.get_certificates_v1()
-            if certs:
-                cert = list(certs)[0]
-                cert_info = {
-                    "serial":  str(cert.serial_number),
-                    "issuer":  cert.issuer.human_friendly if hasattr(cert, 'issuer') else "N/A",
-                }
-        except Exception:
-            pass
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+            stdout = (proc.stdout or "")[:8000]
+            stderr = (proc.stderr or "")[:3000]
+            result = {
+                "name": name,
+                "status": "ok" if proc.returncode == 0 else "error",
+                "returncode": proc.returncode,
+                "stdout": stdout,
+                "stderr": stderr,
+                "findings": [],
+            }
+            if name == "apkid" and stdout:
+                lower = stdout.lower()
+                for kw in ("packer", "obfuscator", "anti_vm", "anti_debug", "protector", "dropper"):
+                    if kw in lower:
+                        result["findings"].append({"type": "APKID_PACKER", "severity": "MEDIUM", "label": f"APKID reported {kw}"})
+            elif name == "apkanalyzer_summary" and stdout:
+                result["summary"] = _parse_apkanalyzer_summary(stdout)
+            elif name == "apkanalyzer_permissions" and stdout:
+                perms = [line.strip() for line in stdout.splitlines() if line.strip()]
+                result["summary"] = {"permissions": perms, "permission_count": len(perms)}
+            elif name == "aapt_badging" and stdout:
+                result["summary"] = _parse_aapt_badging(stdout)
+            elif name == "apksigner":
+                result["summary"] = _parse_apksigner_output(stdout, stderr, proc.returncode)
+                if proc.returncode != 0:
+                    result["findings"].append({
+                        "type": "APK_SIGNATURE_VERIFY_FAILED",
+                        "severity": "MEDIUM",
+                        "label": "APK signature verification issue",
+                    })
+            results.append(result)
+        except subprocess.TimeoutExpired:
+            results.append({"name": name, "status": "timeout", "reason": f"Timed out after {timeout}s"})
+        except Exception as exc:
+            results.append({"name": name, "status": "error", "error": f"{type(exc).__name__}: {exc}"})
+    return results
 
-        data["metadata"] = {
-            "package":       a.get_package(),
-            "version_name":  a.get_androidversion_name(),
-            "version_code":  a.get_androidversion_code(),
-            "min_sdk":       a.get_min_sdk_version(),
-            "target_sdk":    a.get_target_sdk_version(),
-            "app_name":      _safe_str(a.get_app_name()),
-            "certificate":   cert_info,
-            "declared_perms": list(a.get_declared_permissions()),
-        }
 
-        # Permissions
-        data["permissions"] = list(a.get_permissions() or [])
+def run_apktool_decode(apk_path: str, timeout: int = 60) -> Dict[str, Any]:
+    tool = {"name": "apktool_decode", "status": "unavailable", "findings": [], "summary": {}, "strings": []}
+    executable = shutil.which("apktool")
+    if not executable:
+        tool["reason"] = "apktool not installed"
+        return tool
+    out_dir = tempfile.mkdtemp(prefix="apktool_")
+    try:
+        proc = subprocess.run(
+            [executable, "d", "-f", "-s", "-o", out_dir, apk_path],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        tool.update({
+            "status": "ok" if proc.returncode == 0 else "error",
+            "returncode": proc.returncode,
+            "stdout": (proc.stdout or "")[:5000],
+            "stderr": (proc.stderr or "")[:5000],
+            "summary": {"output_dir": out_dir},
+        })
+        manifest_path = os.path.join(out_dir, "AndroidManifest.xml")
+        if os.path.exists(manifest_path):
+            text = _read_text_limited(manifest_path)
+            tool["strings"].extend(extract_printable_strings(text.encode("utf-8", errors="ignore")))
+            manifest_info = _parse_decoded_manifest(text)
+            tool["summary"].update(manifest_info)
+        for root, _, files in os.walk(out_dir):
+            for fname in files[:500]:
+                if fname.endswith((".xml", ".smali", ".json", ".properties", ".txt")):
+                    fpath = os.path.join(root, fname)
+                    try:
+                        if os.path.getsize(fpath) <= 1024 * 1024:
+                            tool["strings"].extend(extract_printable_strings(open(fpath, "rb").read()))
+                    except Exception:
+                        pass
+        tool["strings"] = list(set(tool["strings"]))[:50000]
+    except subprocess.TimeoutExpired:
+        tool.update({"status": "timeout", "reason": f"Timed out after {timeout}s"})
+    except Exception as exc:
+        tool.update({"status": "error", "error": f"{type(exc).__name__}: {exc}"})
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+    return tool
 
-        # Components
-        data["components"] = {
-            "activities": list(a.get_activities() or []),
-            "services":   list(a.get_services() or []),
-            "receivers":  list(a.get_receivers() or []),
-            "providers":  list(a.get_providers() or []),
-        }
 
-        # Intent filters (reveals deep-link schemes, broadcast intercepts)
-        intent_filters = []
-        try:
-            manifest_xml = a.get_android_manifest_xml()
-            if manifest_xml is not None:
-                for comp_tag in ["activity", "service", "receiver"]:
-                    for comp in manifest_xml.iter(comp_tag):
-                        comp_name = comp.get("{http://schemas.android.com/apk/res/android}name", "")
-                        for intent in comp.iter("intent-filter"):
-                            actions = [act.get("{http://schemas.android.com/apk/res/android}name", "")
-                                      for act in intent.iter("action")]
-                            categories = [cat.get("{http://schemas.android.com/apk/res/android}name", "")
-                                         for cat in intent.iter("category")]
-                            data_schemes = []
-                            for d in intent.iter("data"):
-                                scheme = d.get("{http://schemas.android.com/apk/res/android}scheme", "")
-                                host = d.get("{http://schemas.android.com/apk/res/android}host", "")
-                                if scheme or host:
-                                    data_schemes.append({"scheme": scheme, "host": host})
-                            if actions:
-                                intent_filters.append({
-                                    "component": comp_name,
-                                    "component_type": comp_tag,
-                                    "actions": actions,
-                                    "categories": categories,
-                                    "data_schemes": data_schemes,
-                                })
-        except Exception:
-            pass
-        data["intent_filters"] = intent_filters[:100]
-
-        # DEX strings + classes
-        androguard_strings = []
-        classes = []
-        try:
-            from androguard.core.dex import DEX
-            for dex_bytes in a.get_all_dex():
+def run_jadx_decompile(apk_path: str, timeout: int = 90) -> Dict[str, Any]:
+    tool = {"name": "jadx_decompile", "status": "unavailable", "findings": [], "summary": {}, "strings": [], "classes": []}
+    executable = shutil.which("jadx")
+    if not executable:
+        tool["reason"] = "jadx not installed"
+        return tool
+    out_dir = tempfile.mkdtemp(prefix="jadx_")
+    try:
+        proc = subprocess.run(
+            [executable, "--no-res", "--no-imports", "-d", out_dir, apk_path],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        tool.update({
+            "status": "ok" if proc.returncode == 0 else "error",
+            "returncode": proc.returncode,
+            "stdout": (proc.stdout or "")[:5000],
+            "stderr": (proc.stderr or "")[:5000],
+            "summary": {"output_dir": out_dir},
+        })
+        java_files = 0
+        for root, _, files in os.walk(out_dir):
+            for fname in files:
+                if not fname.endswith((".java", ".kt", ".xml")):
+                    continue
+                java_files += 1
+                fpath = os.path.join(root, fname)
+                rel = os.path.relpath(fpath, out_dir)
+                if fname.endswith(".java"):
+                    tool["classes"].append(rel.replace("/", ".").removesuffix(".java"))
                 try:
-                    df = DEX(dex_bytes, using_api=a.get_target_sdk_version())
-                    for s in df.get_strings():
-                        val = s.get_value()
-                        if val and len(val) > 3:
-                            androguard_strings.append(val)
-                    for cls in df.get_classes():
-                        name = cls.get_name()
-                        if name:
-                            classes.append(name.replace("/", ".").strip("L;"))
+                    if os.path.getsize(fpath) <= 1024 * 1024:
+                        data = open(fpath, "rb").read()
+                        tool["strings"].extend(extract_printable_strings(data))
                 except Exception:
                     pass
-        except Exception:
-            pass
-
-        data["strings"] = androguard_strings
-        data["classes"] = classes[:500]
-
-        signal.alarm(0)
-        return data
-
-    except StageTimeout:
-        return None
-    except Exception:
-        return None
+                if java_files >= 3000:
+                    break
+        tool["summary"]["source_file_count"] = java_files
+        tool["strings"] = list(set(tool["strings"]))[:80000]
+        tool["classes"] = list(set(tool["classes"]))[:5000]
+    except subprocess.TimeoutExpired:
+        tool.update({"status": "timeout", "reason": f"Timed out after {timeout}s"})
+    except Exception as exc:
+        tool.update({"status": "error", "error": f"{type(exc).__name__}: {exc}"})
     finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, old_handler)
+        shutil.rmtree(out_dir, ignore_errors=True)
+    return tool
+
+
+def _parse_decoded_manifest(text: str) -> Dict[str, Any]:
+    info: Dict[str, Any] = {}
+    try:
+        root = ET.fromstring(text)
+        ns = "{http://schemas.android.com/apk/res/android}"
+        info["package"] = root.attrib.get("package", "")
+        info["permissions"] = [
+            child.attrib.get(f"{ns}name")
+            for child in root.findall("uses-permission")
+            if child.attrib.get(f"{ns}name")
+        ]
+        app = root.find("application")
+        if app is not None:
+            info["app_label"] = app.attrib.get(f"{ns}label", "")
+            info["debuggable"] = app.attrib.get(f"{ns}debuggable", "false")
+    except Exception:
+        pass
+    return info
+
+
+def _read_text_limited(path: str, limit: int = 2 * 1024 * 1024) -> str:
+    with open(path, "rb") as f:
+        return f.read(limit).decode("utf-8", errors="ignore")
+
+
+def _parse_apkanalyzer_summary(stdout: str) -> Dict[str, Any]:
+    parts = stdout.strip().split()
+    return {
+        "application_id": parts[0] if len(parts) > 0 else "",
+        "version_code": parts[1] if len(parts) > 1 else "",
+        "version_name": parts[2] if len(parts) > 2 else "",
+        "raw": stdout.strip(),
+    }
+
+
+def _parse_aapt_badging(stdout: str) -> Dict[str, Any]:
+    summary: Dict[str, Any] = {"uses_permissions": []}
+    package_match = re.search(r"package: name='([^']+)'.*?versionCode='([^']*)'.*?versionName='([^']*)'", stdout)
+    if package_match:
+        summary.update({
+            "package": package_match.group(1),
+            "version_code": package_match.group(2),
+            "version_name": package_match.group(3),
+        })
+    sdk_match = re.search(r"sdkVersion:'([^']+)'", stdout)
+    target_match = re.search(r"targetSdkVersion:'([^']+)'", stdout)
+    app_match = re.search(r"application-label(?:-[^:]+)?:'([^']+)'", stdout)
+    summary["min_sdk"] = sdk_match.group(1) if sdk_match else ""
+    summary["target_sdk"] = target_match.group(1) if target_match else ""
+    summary["app_label"] = app_match.group(1) if app_match else ""
+    summary["uses_permissions"] = re.findall(r"uses-permission(?:-sdk-\d+)?: name='([^']+)'", stdout)
+    return summary
+
+
+def _parse_apksigner_output(stdout: str, stderr: str, returncode: int) -> Dict[str, Any]:
+    text = f"{stdout}\n{stderr}"
+    return {
+        "verified": returncode == 0,
+        "signer_count": len(re.findall(r"Signer #\d+", text)),
+        "warnings": [line for line in text.splitlines() if "WARNING" in line.upper()][:10],
+        "errors": [line for line in text.splitlines() if "ERROR" in line.upper() or "DOES NOT VERIFY" in line.upper()][:10],
+    }
+
+
+def _merge_android_tool_metadata(result: Dict[str, Any]) -> None:
+    metadata = result.setdefault("metadata", {})
+    permissions = set(result.get("permissions", []) or [])
+
+    def set_if_real(key: str, value: Any) -> None:
+        if value not in (None, "", "N/A", "unknown.package", "Unknown App"):
+            metadata[key] = value
+
+    for tool in result.get("tool_results", []):
+        summary = tool.get("summary") or {}
+        if tool.get("name") == "apktool_decode":
+            set_if_real("package", summary.get("package"))
+            set_if_real("app_name", summary.get("app_label"))
+            if summary.get("debuggable") == "true":
+                metadata["debuggable"] = True
+            permissions.update(summary.get("permissions") or [])
+        elif tool.get("name") == "apkanalyzer_summary":
+            set_if_real("package", summary.get("application_id"))
+            set_if_real("version_code", summary.get("version_code"))
+            set_if_real("version_name", summary.get("version_name"))
+        elif tool.get("name") == "apkanalyzer_permissions":
+            permissions.update(summary.get("permissions") or [])
+        elif tool.get("name") == "aapt_badging":
+            set_if_real("package", summary.get("package"))
+            set_if_real("version_code", summary.get("version_code"))
+            set_if_real("version_name", summary.get("version_name"))
+            set_if_real("min_sdk", summary.get("min_sdk"))
+            set_if_real("target_sdk", summary.get("target_sdk"))
+            set_if_real("app_name", summary.get("app_label"))
+            permissions.update(summary.get("uses_permissions") or [])
+        elif tool.get("name") == "apksigner":
+            metadata["signature_verified"] = bool(summary.get("verified"))
+
+    result["permissions"] = sorted(p for p in permissions if p)
+
+
+def classify_iocs(iocs: List[Dict[str, Any]], apk_result: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Separate operational IOCs from obvious test/fake data."""
+    patterns = _dex_pattern_hits(apk_result.get("tool_results", []))
+    has_network_client = "network_client_usage" in patterns
+    has_theft_capability = bool(
+        {"sms_api_usage", "notification_access_usage", "accessibility_usage", "device_admin_usage"} & patterns
+    )
+    perms = set(apk_result.get("permissions", []))
+    if {
+        "android.permission.READ_SMS",
+        "android.permission.RECEIVE_SMS",
+        "android.permission.SEND_SMS",
+        "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE",
+        "android.permission.BIND_ACCESSIBILITY_SERVICE",
+    } & perms:
+        has_theft_capability = True
+
+    classified = []
+    for ioc in iocs:
+        item = dict(ioc)
+        text = f"{item.get('value', '')} {item.get('context', '')}"
+        ioc_type = item.get("type")
+        confidence = "unknown"
+        role = "artifact"
+        reason = "Static string only; no behavior correlation"
+
+        if _is_test_ioc(item):
+            confidence = "test"
+            reason = "Looks like fake/test/sample data"
+        elif ioc_type in {"telegram_token", "discord_webhook"}:
+            confidence = "active" if (has_network_client or has_theft_capability) else "suspicious"
+            role = "c2"
+            reason = "Token/webhook format is a strong C2 indicator"
+        elif ioc_type in {"firebase_rtdb", "ngrok_tunnel", "pastebin_raw", "github_raw", "smsto_scheme", "whatsapp_forward"}:
+            if has_network_client or has_theft_capability:
+                confidence = "active"
+                role = "c2"
+                reason = "Endpoint is paired with network/client or theft capability"
+            else:
+                confidence = "suspicious"
+                reason = "Endpoint-like string without behavior correlation"
+        elif ioc_type in {"generic_url", "ip_address", "email", "indian_phone", "intl_phone", "firebase_project"}:
+            if TEST_ARTIFACT_RE.search(text):
+                confidence = "test"
+                reason = "Context marks this as test/fake/sample data"
+            elif has_network_client and ioc_type in {"generic_url", "ip_address"}:
+                confidence = "suspicious"
+                role = "endpoint"
+                reason = "Network endpoint string with HTTP/client code present"
+            else:
+                confidence = "artifact"
+                reason = "Contact or endpoint literal without malicious behavior"
+        else:
+            confidence = "suspicious" if has_network_client else "artifact"
+
+        item["confidence"] = confidence
+        item["evidence_role"] = role
+        item["evidence_reason"] = reason
+        classified.append(item)
+    return classified
+
+
+def _is_test_ioc(ioc: Dict[str, Any]) -> bool:
+    value = str(ioc.get("value", "")).lower()
+    context = str(ioc.get("context", "")).lower()
+    if TEST_ARTIFACT_RE.search(f"{value} {context}"):
+        return True
+    if ioc.get("type") == "ip_address":
+        ip = value.split(":")[0]
+        if ip.startswith(("203.0.113.", "198.51.100.", "192.0.2.")):
+            return True
+    if ioc.get("type") in {"email", "generic_url"}:
+        if any(token in value for token in ("example.", "test.", "dummy.", "fake.", "localhost")):
+            return True
+    return False
+
+
+def _dex_pattern_hits(tool_results: List[Dict[str, Any]]) -> set:
+    for tool in tool_results:
+        if tool.get("name") == "dex_pattern_scanner":
+            return set((tool.get("summary", {}).get("hits") or {}).keys())
+    return set()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# STAGE B — FALLBACK: apkInspector + RAW ZIP
+# STAGE A — apkInspector + RAW ZIP MANIFEST EXTRACTION
 # ══════════════════════════════════════════════════════════════════════════════
 
 def _run_fallback(apk_path: str, raw_strings: List[str], timeout: int) -> Dict[str, Any]:
@@ -393,8 +723,8 @@ def _run_fallback(apk_path: str, raw_strings: List[str], timeout: int) -> Dict[s
                 pass
 
         parsed_perms = set()
-        guessed_package = "unknown.obfuscated.malware"
-        app_name = "Unknown App (Decompilation Fallback)"
+        guessed_package = "unknown.package"
+        app_name = "Unknown App"
         components = {"activities": [], "services": [], "receivers": [], "providers": []}
         intent_filters = []
 
@@ -473,7 +803,7 @@ def _run_fallback(apk_path: str, raw_strings: List[str], timeout: int) -> Dict[s
                     parsed_perms.add(match)
 
         # Guess package from strings if not found
-        if guessed_package == "unknown.obfuscated.malware":
+        if guessed_package == "unknown.package":
             package_pattern = re.compile(r'\b[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*\.[a-z0-9_.]+\b')
             for s in raw_strings:
                 if 10 < len(s) < 100:
@@ -481,13 +811,13 @@ def _run_fallback(apk_path: str, raw_strings: List[str], timeout: int) -> Dict[s
                         if not match.startswith(("android.", "java.", "com.android.", "org.xml", "javax.")):
                             guessed_package = match
                             break
-                    if guessed_package != "unknown.obfuscated.malware":
+                    if guessed_package != "unknown.package":
                         break
 
         data["permissions"] = list(parsed_perms)
         data["metadata"] = {
             "package":       guessed_package,
-            "version_name":  "N/A (Decompilation Fallback)",
+            "version_name":  "N/A",
             "version_code":  "N/A",
             "min_sdk":       min_sdk or "N/A",
             "target_sdk":    target_sdk or "N/A",
@@ -529,8 +859,8 @@ def _run_fallback(apk_path: str, raw_strings: List[str], timeout: int) -> Dict[s
 # MAIN ENTRY POINT — STAGED ANALYSIS
 # ══════════════════════════════════════════════════════════════════════════════
 
-def analyze_apk_staged(apk_path: str, androguard_timeout: int = 30,
-                       fallback_timeout: int = 45) -> Dict[str, Any]:
+def analyze_apk_staged(apk_path: str, android_timeout: int = 60,
+                       fallback_timeout: int = 60) -> Dict[str, Any]:
     """
     Full static analysis of an APK file using staged timeouts.
     This is the entry point called from the sandbox subprocess.
@@ -549,6 +879,7 @@ def analyze_apk_staged(apk_path: str, androguard_timeout: int = 30,
         "asset_inventory": {},
         "dex_info": {},
         "cert_info": {},
+        "tool_results": [],
         "threat_indicators": [],
         "analysis_stages": [],
         "error": None,
@@ -563,12 +894,14 @@ def analyze_apk_staged(apk_path: str, androguard_timeout: int = 30,
         "hashes": compute_hashes(apk_path),
     }
 
-    # ── Always-run extractions (fast, no Androguard dependency) ──────────────
+    # ── Always-run extractions (fast, no heavyweight dependency) ─────────────
     raw_strings = extract_raw_strings_from_apk(apk_path)
     result["native_libs"] = extract_native_libs(apk_path)
     result["asset_inventory"] = extract_asset_inventory(apk_path)
     result["dex_info"] = extract_dex_metadata(apk_path)
     result["cert_info"] = extract_certificate_info(apk_path) or {}
+    result["tool_results"].append(run_zip_structure_analyzer(apk_path))
+    result["analysis_stages"].append("zip_structure")
 
     # ── Tampering / Anti-Analysis Detection ──────────────────────────────────
     tamper_alerts = []
@@ -607,32 +940,48 @@ def analyze_apk_staged(apk_path: str, androguard_timeout: int = 30,
         except Exception:
             pass
 
-    # ── Stage A: Androguard ──────────────────────────────────────────────────
-    ag_data = _run_androguard(apk_path, androguard_timeout)
+    # ── Stage A: apkInspector manifest + raw extraction ──────────────────────
+    fb_data = _run_fallback(apk_path, raw_strings, fallback_timeout)
+    result["analysis_stages"].append("apkinspector_manifest")
+    result["analysis_stages"].append("fallback_raw")
+    result["sandbox_info"] = "APK analyzed by Android SDK, apkInspector, APKTool, JADX, APKID, AAPT and APKSigner static engines; APK was never executed"
+    result["metadata"] = fb_data["metadata"]
+    result["permissions"] = fb_data["permissions"]
+    result["components"] = fb_data.get("components", {})
+    result["intent_filters"] = fb_data.get("intent_filters", [])
+    result["strings"] = fb_data.get("strings", raw_strings)
+    result["classes"] = fb_data.get("classes", [])
 
-    if ag_data is not None:
-        result["analysis_stages"].append("androguard_full")
-        result["sandbox_info"] = "APK analyzed via Androguard static engine in isolated subprocess"
+    # ── Stage B: APKTool/JADX decompile passes ───────────────────────────────
+    apktool_result = run_apktool_decode(apk_path, timeout=android_timeout)
+    result["tool_results"].append(apktool_result)
+    if apktool_result.get("status") == "ok":
+        result["analysis_stages"].append("apktool_decode")
+        result["strings"] = list(set(result.get("strings", []) + apktool_result.get("strings", [])))
+    elif apktool_result.get("status") == "unavailable":
+        result["analysis_stages"].append("apktool_decode_unavailable")
 
-        result["metadata"] = ag_data["metadata"]
-        result["permissions"] = ag_data["permissions"]
-        result["components"] = ag_data["components"]
-        result["intent_filters"] = ag_data.get("intent_filters", [])
-        result["strings"] = list(set(ag_data.get("strings", []) + raw_strings))
-        result["classes"] = ag_data.get("classes", [])
-    else:
-        # ── Stage B: Fallback ────────────────────────────────────────────────
-        result["analysis_stages"].append("androguard_failed")
-        result["analysis_stages"].append("fallback_raw")
-        result["sandbox_info"] = "APK analyzed in fallback raw extractor — Androguard parser failed/timed out"
+    jadx_result = run_jadx_decompile(apk_path, timeout=max(android_timeout, 90))
+    result["tool_results"].append(jadx_result)
+    if jadx_result.get("status") == "ok":
+        result["analysis_stages"].append("jadx_decompile")
+        result["strings"] = list(set(result.get("strings", []) + jadx_result.get("strings", [])))
+        result["classes"] = list(set(result.get("classes", []) + jadx_result.get("classes", [])))
+    elif jadx_result.get("status") == "unavailable":
+        result["analysis_stages"].append("jadx_decompile_unavailable")
 
-        fb_data = _run_fallback(apk_path, raw_strings, fallback_timeout)
-        result["metadata"] = fb_data["metadata"]
-        result["permissions"] = fb_data["permissions"]
-        result["components"] = fb_data.get("components", {})
-        result["intent_filters"] = fb_data.get("intent_filters", [])
-        result["strings"] = fb_data.get("strings", raw_strings)
-        result["classes"] = fb_data.get("classes", [])
+    result["tool_results"].append(run_dex_pattern_analyzer(result.get("strings", []), result.get("classes", [])))
+    result["analysis_stages"].append("dex_pattern_scanner")
+
+    external_tools = run_external_cli_analyzers(apk_path)
+    result["tool_results"].extend(external_tools)
+    for tool in external_tools:
+        if tool.get("status") == "ok":
+            result["analysis_stages"].append(tool["name"])
+        elif tool.get("status") == "unavailable":
+            result["analysis_stages"].append(f"{tool['name']}_unavailable")
+
+    _merge_android_tool_metadata(result)
 
     # ── Dangerous permissions scoring ────────────────────────────────────────
     for perm in result["permissions"]:
@@ -673,7 +1022,7 @@ def analyze_apk_staged(apk_path: str, androguard_timeout: int = 30,
 
     # ── Threat indicators (heuristics) ───────────────────────────────────────
     indicators = _compute_threat_indicators(result)
-    result["threat_indicators"] = tamper_alerts + indicators
+    result["threat_indicators"] = tamper_alerts + _tool_findings_to_indicators(result["tool_results"]) + indicators
 
     return result
 
@@ -700,7 +1049,7 @@ def _compute_threat_indicators(result: Dict[str, Any]) -> List[Dict[str, str]]:
             "type": "SMS_INTERCEPTION",
             "label": "SMS Interception Combo",
             "detail": "App requests both READ_SMS + RECEIVE_SMS — classic OTP stealer pattern",
-            "severity": "CRITICAL",
+            "severity": "HIGH",
         })
 
     # SMS forwarding
@@ -709,7 +1058,7 @@ def _compute_threat_indicators(result: Dict[str, Any]) -> List[Dict[str, str]]:
             "type": "SMS_FORWARD",
             "label": "SMS Forwarding",
             "detail": "App can both receive AND send SMS — likely forwards OTPs to attacker",
-            "severity": "CRITICAL",
+            "severity": "HIGH",
         })
 
     # Boot persistence
@@ -736,7 +1085,7 @@ def _compute_threat_indicators(result: Dict[str, Any]) -> List[Dict[str, str]]:
             "type": "ACCESSIBILITY_ABUSE",
             "label": "Accessibility Service Abuse",
             "detail": "Accessibility service abuse — can read screen content, simulate taps",
-            "severity": "CRITICAL",
+            "severity": "HIGH",
         })
 
     # Device admin abuse
@@ -745,7 +1094,7 @@ def _compute_threat_indicators(result: Dict[str, Any]) -> List[Dict[str, str]]:
             "type": "DEVICE_ADMIN",
             "label": "Device Admin Abuse",
             "detail": "Requests device admin privileges — prevents uninstall, can wipe device",
-            "severity": "CRITICAL",
+            "severity": "HIGH",
         })
 
     # Notification listener
@@ -754,7 +1103,7 @@ def _compute_threat_indicators(result: Dict[str, Any]) -> List[Dict[str, str]]:
             "type": "NOTIFICATION_STEAL",
             "label": "Notification Listener",
             "detail": "Can read ALL notifications including OTP codes, banking alerts, and messages",
-            "severity": "CRITICAL",
+            "severity": "HIGH",
         })
 
     # Obfuscation check
@@ -813,10 +1162,36 @@ def _compute_threat_indicators(result: Dict[str, Any]) -> List[Dict[str, str]]:
                 "type": "SMS_BROADCAST_RECEIVER",
                 "label": "SMS Broadcast Receiver",
                 "detail": f"Component '{intf['component']}' listens for incoming SMS broadcasts — intercepting text messages at system level",
-                "severity": "CRITICAL",
+                "severity": "HIGH",
             })
             break
 
+    return indicators
+
+
+def _tool_findings_to_indicators(tool_results: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    indicators = []
+    for tool in tool_results:
+        if tool.get("status") not in ("ok", "error"):
+            continue
+        for finding in tool.get("findings", []) or []:
+            severity = finding.get("severity", "LOW")
+            label = finding.get("label", "Static analyzer finding")
+            if tool.get("name") == "dex_pattern_scanner":
+                type_name = "DEX_PATTERN"
+            elif tool.get("name") == "zip_structure":
+                type_name = "ZIP_STRUCTURE"
+            else:
+                type_name = "EXTERNAL_TOOL"
+            detail = label
+            if finding.get("matches"):
+                detail = f"{label}: {', '.join(finding['matches'])}"
+            indicators.append({
+                "type": type_name,
+                "label": label,
+                "detail": f"{tool.get('name', 'tool')}: {detail}",
+                "severity": severity,
+            })
     return indicators
 
 
